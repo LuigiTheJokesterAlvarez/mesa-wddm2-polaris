@@ -472,18 +472,20 @@ wsi_dxgi_create_d3d12_resource(struct wsi_win32_swapchain *chain,
    desc.Format = convert_to_dxgi_format(chain->base.image_info.create.format);
    desc.SampleDesc = {1, 0};
    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-   desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+   desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
 
    d3d12_device = (ID3D12Device *)wsi_device->win32.get_d3d12_device(chain->base.device);
    hr = d3d12_device->CreateCommittedResource(&heap_props,
                                               D3D12_HEAP_FLAG_SHARED,
                                               &desc,
-                                              D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                              D3D12_RESOURCE_STATE_COMMON,
                                               NULL,
                                               IID_PPV_ARGS(&win32_image->dxgi.blit_res));
 
-   if (hr != S_OK)
+   if (hr != S_OK) {
+      fprintf(stderr, "CreateCommittedResource failed 0x%lX\n", hr);
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
 
    if (out_handle) {
       hr = d3d12_device->CreateSharedHandle((ID3D12DeviceChild *)win32_image->dxgi.blit_res,
@@ -492,6 +494,7 @@ wsi_dxgi_create_d3d12_resource(struct wsi_win32_swapchain *chain,
                                             NULL,
                                             out_handle);
       if (hr != S_OK) {
+         fprintf(stderr, "CreateSharedHandle resource failed 0x%lX\n", hr);
          win32_image->dxgi.blit_res->Release();
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
       }
@@ -514,13 +517,16 @@ wsi_dxgi_create_blit_context(struct wsi_win32_swapchain *chain,
    d3d12_device = (ID3D12Device *)wsi_device->win32.get_d3d12_device(chain->base.device);
    hr = d3d12_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
                                              IID_PPV_ARGS(&win32_image->dxgi.cmd_alloc));
-   if (FAILED(hr))
+   if (FAILED(hr)) {
+      fprintf(stderr, "CreateCommandAllocator failed 0x%lX\n", hr);
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
 
    hr = d3d12_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
                                         win32_image->dxgi.cmd_alloc, NULL,
                                         IID_PPV_ARGS(&win32_image->dxgi.cmd_list));
    if (FAILED(hr)) {
+      fprintf(stderr, "CreateCommandList failed 0x%lX\n", hr);
       win32_image->dxgi.cmd_alloc->Release();
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
@@ -536,7 +542,7 @@ wsi_dxgi_create_blit_context(struct wsi_win32_swapchain *chain,
    cmd_list->ResourceBarrier(1, &barrier);
 
    barrier.Transition.pResource = src;
-   barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+   barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
    cmd_list->ResourceBarrier(1, &barrier);
 
@@ -549,7 +555,7 @@ wsi_dxgi_create_blit_context(struct wsi_win32_swapchain *chain,
 
    barrier.Transition.pResource = src;
    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-   barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+   barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
    cmd_list->ResourceBarrier(1, &barrier);
 
    cmd_list->Close();
@@ -627,9 +633,12 @@ wsi_create_dxgi_image_mem(const struct wsi_swapchain *drv_chain,
    uint32_t image_idx =
       ((uintptr_t)win32_image - (uintptr_t)chain->images) /
       sizeof(*win32_image);
-   if (FAILED(chain->dxgi->GetBuffer(image_idx,
-                                     IID_PPV_ARGS(&win32_image->dxgi.swapchain_res))))
+   HRESULT ghr = chain->dxgi->GetBuffer(image_idx,
+                                        IID_PPV_ARGS(&win32_image->dxgi.swapchain_res));
+   if (FAILED(ghr)) {
+      fprintf(stderr, "DXGI GetBuffer failed 0x%lX\n", ghr);
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
 
    if (wsi->win32.create_image_memory) {
       VkResult result =
@@ -638,8 +647,10 @@ wsi_create_dxgi_image_mem(const struct wsi_swapchain *drv_chain,
                                         &chain->base.alloc,
                                         chain->base.blit.type == WSI_SWAPCHAIN_NO_BLIT ?
                                         &image->memory : &image->blit.memory);
-      if (result != VK_SUCCESS)
+      if (result != VK_SUCCESS) {
+         fprintf(stderr, "win32.create_image_memory failed %d\n", result);
          return result;
+      }
 
       if (chain->base.blit.type == WSI_SWAPCHAIN_NO_BLIT)
          return VK_SUCCESS;
@@ -1137,12 +1148,15 @@ wsi_win32_surface_create_swapchain_dxgi(
          chain->base.blit.semaphores[i],
          VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT,
       };
-      wsi->wsi->GetSemaphoreWin32HandleKHR(device, &get_info, &handle);
+      VkResult get_res = wsi->wsi->GetSemaphoreWin32HandleKHR(device, &get_info, &handle);
+      fprintf(stderr, "GetSemaphoreWin32HandleKHR: res=%d handle=%p\n", get_res, handle);
       hr = d3d12_device->OpenSharedHandle(handle,
                                           IID_PPV_ARGS(&chain->d3d12_blit_fences[i]));
       CloseHandle(handle);
-      if (FAILED(hr))
+      if (FAILED(hr)) {
+         fprintf(stderr, "DXGI OpenSharedHandle fence failed 0x%lX\n", hr);
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      }
    }
 
    return VK_SUCCESS;

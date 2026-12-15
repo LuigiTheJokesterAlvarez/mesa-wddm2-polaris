@@ -664,7 +664,9 @@ radv_wddm2_bo_from_handle(struct radeon_winsys *_ws, void *handle, unsigned prio
    }
 
    /* Allocate buffer for private driver data */
-   void *pdata = calloc(1, query_info.TotalPrivateDriverDataSize + query_info.PrivateRuntimeDataSize +
+   void *pdata = calloc(1, query_info.TotalPrivateDriverDataSize +
+                           query_info.ResourcePrivateDriverDataSize +
+                           query_info.PrivateRuntimeDataSize +
                            query_info.NumAllocations * sizeof(D3DDDI_OPENALLOCATIONINFO2));
    if (!pdata) {
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -672,7 +674,7 @@ radv_wddm2_bo_from_handle(struct radeon_winsys *_ws, void *handle, unsigned prio
    }
    void *res_pdata = (uint8_t *)pdata + query_info.TotalPrivateDriverDataSize;
    void *runtime_data = (uint8_t *)res_pdata + query_info.ResourcePrivateDriverDataSize;
-   D3DDDI_OPENALLOCATIONINFO2 *alloc_info = (D3DDDI_OPENALLOCATIONINFO2 *)((uint8_t *)res_pdata + query_info.PrivateRuntimeDataSize);
+   D3DDDI_OPENALLOCATIONINFO2 *alloc_info = (D3DDDI_OPENALLOCATIONINFO2 *)((uint8_t *)runtime_data + query_info.PrivateRuntimeDataSize);
 
    D3DKMT_OPENRESOURCEFROMNTHANDLE open_resource = {
       .hDevice = ws->device_h,
@@ -688,6 +690,7 @@ radv_wddm2_bo_from_handle(struct radeon_winsys *_ws, void *handle, unsigned prio
    };
    status = WDDM2_DISPATCH(OpenResourceFromNtHandle(&open_resource));
    if (!NT_SUCCESS(status)) {
+      fprintf(stderr, "OpenResourceFromNtHandle failed 0x%X\n", status);
       result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
       goto error_import;
    }
@@ -697,6 +700,10 @@ radv_wddm2_bo_from_handle(struct radeon_winsys *_ws, void *handle, unsigned prio
 
    bo->base.obj_id = bo->base.handle = alloc_info[0].hAllocation;
    bo->base.size = entry->bo_info.phys_size;
+   fprintf(stderr, "bo_from_handle: num=%u pdata=%u res=%u rt=%u hAlloc=0x%x phys=0x%" PRIx64 " swizzle=0x%x w=%u slice=%u\n",
+           query_info.NumAllocations, query_info.TotalPrivateDriverDataSize,
+           query_info.ResourcePrivateDriverDataSize, query_info.PrivateRuntimeDataSize,
+           bo->base.handle, bo->base.size, surf->swizzle_mode, surf->width, surf->slice_size);
 
    bo->md.u.gfx9.swizzle_mode = surf->swizzle_mode;
    bo->md.metadata_type = RADEON_METADATA_TYPE_KMW;
@@ -709,12 +716,14 @@ radv_wddm2_bo_from_handle(struct radeon_winsys *_ws, void *handle, unsigned prio
       .MinimumAddress = RADV_WDDM2_HEAP_START,
       .MaximumAddress = RADV_WDDM2_REPLAY_HEAP_START,
       .hAllocation = bo->base.handle,
+      .SizeInPages = align64(bo->base.size, 4096) / 4096,
       .Protection = {
          .Write = 1,
       },
    };
    status = WDDM2_DISPATCH(MapGpuVirtualAddress(&map));
    if (!NT_SUCCESS(status)) {
+      fprintf(stderr, "bo_from_handle MapGpuVirtualAddress failed 0x%X\n", status);
       result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
       goto error_import;
    }
@@ -734,6 +743,7 @@ radv_wddm2_bo_from_handle(struct radeon_winsys *_ws, void *handle, unsigned prio
    };
    status = WDDM2_DISPATCH(MakeResident(&make_resident));
    if (!NT_SUCCESS(status)) {
+      fprintf(stderr, "bo_from_handle MakeResident failed 0x%X\n", status);
       result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
       goto error_map;
    }
@@ -747,6 +757,7 @@ radv_wddm2_bo_from_handle(struct radeon_winsys *_ws, void *handle, unsigned prio
    };
    status = WDDM2_DISPATCH(WaitForSynchronizationObjectFromCpu(&wait));
    if (!NT_SUCCESS(status)) {
+      fprintf(stderr, "bo_from_handle WaitForSync failed 0x%X\n", status);
       result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
       goto error_map;
    }

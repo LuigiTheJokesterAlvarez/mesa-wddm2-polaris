@@ -104,8 +104,8 @@ vk_wddm2_monitored_fence_init(struct vk_device *device,
       .Info = {
          .Type = D3DDDI_MONITORED_FENCE,
          .Flags = {
-            .Shared = (sync->flags & VK_SYNC_IS_SHARED) != 0,
-            .NtSecuritySharing = (sync->flags & VK_SYNC_IS_SHARED) != 0,
+            .Shared = (sync->flags & (VK_SYNC_IS_SHARED | VK_SYNC_IS_SHAREABLE)) != 0,
+            .NtSecuritySharing = (sync->flags & (VK_SYNC_IS_SHARED | VK_SYNC_IS_SHAREABLE)) != 0,
             /* This gets us 64-bit fences */
             .NoGPUAccess = false,
          },
@@ -122,15 +122,17 @@ vk_wddm2_monitored_fence_init(struct vk_device *device,
    fence->handle = create.hSyncObject;
    fence->value_map = create.Info.MonitoredFence.FenceValueCPUVirtualAddress;
 #ifdef _WIN32
-   {
+   if (sync->flags & (VK_SYNC_IS_SHARED | VK_SYNC_IS_SHAREABLE)) {
       OBJECT_ATTRIBUTES oa = { sizeof(OBJECT_ATTRIBUTES) };
-      WDDM2_DISPATCH(ShareObjects(
+      NTSTATUS share_st = WDDM2_DISPATCH(ShareObjects(
          1,
          &fence->handle,
          &oa,
          D3DDDI_SYNC_OBJECT_ALL_ACCESS,
          &fence->shared_handle
       ));
+      fprintf(stderr, "ShareObjects(flags=0x%x): status=0x%X handle=%p\n",
+              sync->flags, share_st, fence->shared_handle);
    }
 #endif
 
@@ -306,7 +308,7 @@ vk_wddm2_monitored_fence_import_opaque_win32_handle(struct vk_device *device,
                                                    const wchar_t *name)
 {
    struct vk_wddm2_monitored_fence *fence = to_wddm2_monitored_fence(sync);
-   bool shared = (sync->flags & VK_SYNC_IS_SHARED) != 0;
+   bool shared = (sync->flags & (VK_SYNC_IS_SHARED | VK_SYNC_IS_SHAREABLE)) != 0;
    NTSTATUS status;
    
    assert(name == NULL);
@@ -346,6 +348,8 @@ vk_wddm2_monitored_fence_export_opaque_win32_handle(struct vk_device *device,
    BOOL ok = DuplicateHandle(process, (HANDLE)fence->shared_handle,
                              process, (HANDLE *)handle, 0,
                              false, DUPLICATE_SAME_ACCESS);
+   fprintf(stderr, "export_win32_handle: shared=%p ok=%d err=%lu out=%p\n",
+           fence->shared_handle, ok, ok ? 0UL : GetLastError(), *handle);
    if (!ok)
       return vk_errorf(device, VK_ERROR_UNKNOWN, "DuplicateHandle failed");
 

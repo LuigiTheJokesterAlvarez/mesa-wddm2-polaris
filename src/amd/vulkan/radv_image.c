@@ -1845,16 +1845,26 @@ radv_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo, const V
       return wsi_common_create_swapchain_image(pdev->vk.wsi_device, pCreateInfo, pImage);
 
    const struct wsi_image_create_info *wsi_info = vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
-   bool scanout = wsi_info && wsi_info->scanout;
    bool prime_blit_src = wsi_info && wsi_info->blit_src;
+   bool scanout = (wsi_info && wsi_info->scanout) || (prime_blit_src && pdev->info.gfx_level < GFX9);
 
-   return radv_image_create(_device,
-                            &(struct radv_image_create_info){
-                               .vk_info = pCreateInfo,
-                               .scanout = scanout,
-                               .prime_blit_src = prime_blit_src,
-                            },
-                            pAllocator, pImage, false);
+   VkResult result = radv_image_create(_device,
+                                       &(struct radv_image_create_info){
+                                          .vk_info = pCreateInfo,
+                                          .scanout = scanout,
+                                          .prime_blit_src = prime_blit_src,
+                                          .no_metadata_planes = prime_blit_src && pdev->info.gfx_level < GFX9,
+                                       },
+                                       pAllocator, pImage, false);
+   if (result == VK_SUCCESS && prime_blit_src && pdev->info.gfx_level < GFX9) {
+      VK_FROM_HANDLE(radv_image, img, *pImage);
+      img->planes[0].surface.u.legacy.tiling_index[0] = 11;
+      const struct radeon_surf *s = &img->planes[0].surface;
+      fprintf(stderr, "wsi blit_src surf: tile_idx=%u macro=%u swizzle=%u mode=%u pitch=%u size=%" PRIu64 " cmask=%" PRIu64 " meta=%" PRIu64 "\n",
+              s->u.legacy.tiling_index[0], s->u.legacy.macro_tile_index, s->tile_swizzle,
+              s->u.legacy.level[0].mode, s->u.legacy.level[0].nblk_x, s->surf_size, s->cmask_offset, s->meta_offset);
+   }
+   return result;
 }
 
 VKAPI_ATTR void VKAPI_CALL

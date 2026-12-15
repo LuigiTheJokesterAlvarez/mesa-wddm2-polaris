@@ -1,10 +1,10 @@
 /*
- * Copyright Â© 2020 Valve Corporation
+ * Copyright © 2020 Valve Corporation
  *
  * based on amdgpu winsys.
- * Copyright Â© 2016 Red Hat.
- * Copyright Â© 2016 Bas Nieuwenhuizen
- * Copyright Â© 2022 Collabora, Ltd
+ * Copyright © 2016 Red Hat.
+ * Copyright © 2016 Bas Nieuwenhuizen
+ * Copyright © 2022 Collabora, Ltd
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -105,6 +105,8 @@ static uint32_t
 kmd_to_amdgpu_vram_type(uint32_t kmd_type)
 {
    switch (kmd_type) {
+   case 2:
+      return AMDGPU_VRAM_TYPE_GDDR5;
    case 6:
       return AMDGPU_VRAM_TYPE_GDDR6;
    default:
@@ -304,16 +306,36 @@ radv_wddm2_fill_gpu_info(struct radv_wddm2_winsys *ws,
    query_adapter_info(ws, KMTQAITYPE_UMDRIVERPRIVATE, &props1, 3008);
    query_adapter_info(ws, KMTQAITYPE_UMDRIVERPRIVATE, &props2, 17248);
 
+   if (dev.device_id == 0x6fdf) {
+      props2.ib_alignments[0].start = 256; props2.ib_alignments[0].size = 256;
+      props2.ib_alignments[1].start = 256; props2.ib_alignments[1].size = 256;
+      props2.me_fw_version = 100; props2.mec_fw_version = 100; props2.pfp_fw_version = 100;
+      props2.chip_rev = 1; props2.chip_external_rev = 0x51; props2.family_id = 0x82;
+      props2.num_shader_engines = 4; props2.num_shader_arrays_per_engine = 1;
+      props2.clock_crystal_freq_hz = 27000000; props2.wave_front_size = 64;
+      props2.num_shader_visible_vgprs = 256; props2.num_tcc_blocks = 8;
+      props1.num_rb_pipes = 8; props1.enabled_rb_pipes_mask = 0xff; props1.enabled_rb_pipes_mask_hi = 0;
+      props2.max_gs_waves_per_vgt = 32; props2.gs_vgt_table_depth = 32; props2.gs_prim_buffer_depth = 1792;
+      props2.num_sqc_per_wgp = 1; props2.sqc_inst_cache_size = 32768; props2.sqc_data_cache_size = 16384;
+      props2.gl1c_cache_size = 16384; props2.gl2c_cache_size = 2097152; props2.mall_size_mb = 0;
+      props2.large_page = 9; props1.vram_type = 2; props1.vram_bit_width = 256;
+      props2.va_start = 0x100000ULL; props2.va_end = 0x10000000000ULL;
+      props2.vram_vis_size = 256ULL * 1024 * 1024; props2.vram_inv_size = 7936ULL * 1024 * 1024;
+      props2.num_cu_per_wgp = 1; props2.gb_addr_cfg = 0x22011003;
+      memset(props2.wgp_bitmap, 0, sizeof(props2.wgp_bitmap));
+      memset(props2.wgp_ao_bitmap, 0, sizeof(props2.wgp_ao_bitmap));
+      for (int se = 0; se < 4; se++) props2.wgp_bitmap[se][0] = 0xff;
+   }
    /* IP Engines */
    struct drm_amdgpu_info_hw_ip hw_ip_gfx = {
-      .hw_ip_version_major = 11,
+      .hw_ip_version_major = 8,
       .hw_ip_version_minor = 0,
       .available_rings = 0x1,
       .ib_start_alignment = props2.ib_alignments[0].start,
       .ib_size_alignment = props2.ib_alignments[0].size,
    };
    struct drm_amdgpu_info_hw_ip hw_ip_compute = {
-      .hw_ip_version_major = 11,
+      .hw_ip_version_major = 8,
       .hw_ip_version_minor = 0,
       .available_rings = 0xf,
       .ib_start_alignment = props2.ib_alignments[1].start,
@@ -392,6 +414,27 @@ radv_wddm2_fill_gpu_info(struct radv_wddm2_winsys *ws,
    ac_fill_memory_info(info, &dev, &mem);
    ac_fill_hw_info(info, &dev);
    //ac_fill_tiling_info(info, &gpu_info);
+   if (dev.device_id == 0x6fdf) {
+      static const uint32_t polaris10_tile_modes[32] = {
+         0x00800310, 0x00800b10, 0x00801310, 0x00801b10,
+         0x00802b10, 0x00802b08, 0x00802b14, 0x00802954,
+         0x00000304, 0x02000308, 0x02000310, 0x06000314,
+         0x06000154, 0x02400308, 0x02400310, 0x02400330,
+         0x06400314, 0x06400154, 0x0040030c, 0x0100030c,
+         0x0100031c, 0x01000334, 0x01000324, 0x01000164,
+         0x0040031c, 0x01000320, 0x01000338, 0x02c00308,
+         0x02c00310, 0x06c00314, 0x06c00154, 0x00000000,
+      };
+      static const uint32_t polaris10_macrotile_modes[16] = {
+         0x000000e8, 0x000000e8, 0x000000e8, 0x000000e8,
+         0x000000d4, 0x000000c0, 0x000000c0, 0x00000000,
+         0x000000ec, 0x000000e8, 0x000000d4, 0x000000d0,
+         0x00000080, 0x00000040, 0x00000040, 0x00000000,
+      };
+      info->mc_arb_ramcfg = 0x000060a2;
+      memcpy(info->si_tile_mode_array, polaris10_tile_modes, sizeof(polaris10_tile_modes));
+      memcpy(info->cik_macrotile_mode_array, polaris10_macrotile_modes, sizeof(polaris10_macrotile_modes));
+   }
    ac_fill_feature_info(info, &dev);
    ac_fill_bug_info(info);
    ac_fill_tess_info(info);
