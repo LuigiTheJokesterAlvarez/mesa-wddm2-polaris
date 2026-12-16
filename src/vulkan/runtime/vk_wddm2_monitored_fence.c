@@ -131,8 +131,7 @@ vk_wddm2_monitored_fence_init(struct vk_device *device,
          D3DDDI_SYNC_OBJECT_ALL_ACCESS,
          &fence->shared_handle
       ));
-      fprintf(stderr, "ShareObjects(flags=0x%x): status=0x%X handle=%p\n",
-              sync->flags, share_st, fence->shared_handle);
+      (void)share_st;
    }
 #endif
 
@@ -348,8 +347,7 @@ vk_wddm2_monitored_fence_export_opaque_win32_handle(struct vk_device *device,
    BOOL ok = DuplicateHandle(process, (HANDLE)fence->shared_handle,
                              process, (HANDLE *)handle, 0,
                              false, DUPLICATE_SAME_ACCESS);
-   fprintf(stderr, "export_win32_handle: shared=%p ok=%d err=%lu out=%p\n",
-           fence->shared_handle, ok, ok ? 0UL : GetLastError(), *handle);
+   (void)0;
    if (!ok)
       return vk_errorf(device, VK_ERROR_UNKNOWN, "DuplicateHandle failed");
 

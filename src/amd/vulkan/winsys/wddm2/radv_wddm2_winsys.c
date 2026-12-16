@@ -166,12 +166,14 @@ radv_wddm2_fill_gpu_info(struct radv_wddm2_winsys *ws,
    info->valid_luid = true;
    memcpy(info->luid, &ws->adapter_luid, sizeof(info->luid));
 
-   /* GTT size */
+   /* GTT & Dedicated VRAM size */
+   uint64_t dedicated_vram = 0;
    {
       D3DKMT_SEGMENTSIZEINFO segment = {};
       if (NT_SUCCESS(query_adapter_info(ws, KMTQAITYPE_GETSEGMENTSIZE,
                                         &segment, sizeof(segment)))) {
          mem.gtt.total_heap_size = segment.SharedSystemMemorySize;
+         dedicated_vram = segment.DedicatedVideoMemorySize;
       }
    }
 
@@ -320,7 +322,11 @@ radv_wddm2_fill_gpu_info(struct radv_wddm2_winsys *ws,
       props2.gl1c_cache_size = 16384; props2.gl2c_cache_size = 2097152; props2.mall_size_mb = 0;
       props2.large_page = 9; props1.vram_type = 2; props1.vram_bit_width = 256;
       props2.va_start = 0x100000ULL; props2.va_end = 0x10000000000ULL;
-      props2.vram_vis_size = 256ULL * 1024 * 1024; props2.vram_inv_size = 7936ULL * 1024 * 1024;
+      uint64_t total_vram = dedicated_vram ? dedicated_vram : (8192ULL * 1024 * 1024);
+      props2.vram_vis_size = MIN2(total_vram, 256ULL * 1024 * 1024);
+      props2.vram_inv_size = total_vram - props2.vram_vis_size;
+      fprintf(stderr, "Polaris VRAM detected: %" PRIu64 " MB (vis=%" PRIu64 " MB)\n",
+              total_vram / (1024 * 1024), props2.vram_vis_size / (1024 * 1024));
       props2.num_cu_per_wgp = 1; props2.gb_addr_cfg = 0x22011003;
       memset(props2.wgp_bitmap, 0, sizeof(props2.wgp_bitmap));
       memset(props2.wgp_ao_bitmap, 0, sizeof(props2.wgp_ao_bitmap));

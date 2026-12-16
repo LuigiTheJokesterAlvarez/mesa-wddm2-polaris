@@ -463,16 +463,29 @@ wsi_dxgi_create_d3d12_resource(struct wsi_win32_swapchain *chain,
    heap_props.VisibleNodeMask = 1;
 
    D3D12_RESOURCE_DESC desc = { 0 };
-   desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-   desc.Alignment = 0;
-   desc.Width = chain->extent.width;
-   desc.Height = chain->extent.height;
-   desc.DepthOrArraySize = 1;
-   desc.MipLevels = 1;
-   desc.Format = convert_to_dxgi_format(chain->base.image_info.create.format);
-   desc.SampleDesc = {1, 0};
-   desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-   desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+   if (chain->base.blit.type == WSI_SWAPCHAIN_BUFFER_BLIT) {
+      desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+      desc.Alignment = 0;
+      desc.Width = chain->base.image_info.linear_size;
+      desc.Height = 1;
+      desc.DepthOrArraySize = 1;
+      desc.MipLevels = 1;
+      desc.Format = DXGI_FORMAT_UNKNOWN;
+      desc.SampleDesc = {1, 0};
+      desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+      desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+   } else {
+      desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+      desc.Alignment = 0;
+      desc.Width = chain->extent.width;
+      desc.Height = chain->extent.height;
+      desc.DepthOrArraySize = 1;
+      desc.MipLevels = 1;
+      desc.Format = convert_to_dxgi_format(chain->base.image_info.create.format);
+      desc.SampleDesc = {1, 0};
+      desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+      desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+   }
 
    d3d12_device = (ID3D12Device *)wsi_device->win32.get_d3d12_device(chain->base.device);
    hr = d3d12_device->CreateCommittedResource(&heap_props,
@@ -546,7 +559,26 @@ wsi_dxgi_create_blit_context(struct wsi_win32_swapchain *chain,
    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
    cmd_list->ResourceBarrier(1, &barrier);
 
-   cmd_list->CopyResource(dst, src);
+   if (chain->base.blit.type == WSI_SWAPCHAIN_BUFFER_BLIT) {
+      D3D12_TEXTURE_COPY_LOCATION dst_loc = { 0 };
+      dst_loc.pResource = dst;
+      dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+      dst_loc.SubresourceIndex = 0;
+
+      D3D12_TEXTURE_COPY_LOCATION src_loc = { 0 };
+      src_loc.pResource = src;
+      src_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+      src_loc.PlacedFootprint.Offset = 0;
+      src_loc.PlacedFootprint.Footprint.Format = convert_to_dxgi_format(chain->base.image_info.create.format);
+      src_loc.PlacedFootprint.Footprint.Width = chain->extent.width;
+      src_loc.PlacedFootprint.Footprint.Height = chain->extent.height;
+      src_loc.PlacedFootprint.Footprint.Depth = 1;
+      src_loc.PlacedFootprint.Footprint.RowPitch = chain->base.image_info.linear_stride;
+
+      cmd_list->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, NULL);
+   } else {
+      cmd_list->CopyResource(dst, src);
+   }
 
    barrier.Transition.pResource = dst;
    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -558,9 +590,11 @@ wsi_dxgi_create_blit_context(struct wsi_win32_swapchain *chain,
    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
    cmd_list->ResourceBarrier(1, &barrier);
 
-   cmd_list->Close();
-
-   return VK_SUCCESS;
+   HRESULT close_hr = cmd_list->Close();
+   fprintf(stderr, "dxgi blit_ctx: type=%d %ux%u stride=%u size=%llu close=0x%lX\n",
+           chain->base.blit.type, chain->extent.width, chain->extent.height,
+           chain->base.image_info.linear_stride, (unsigned long long)chain->base.image_info.linear_size, close_hr);
+   return SUCCEEDED(close_hr) ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
 }
 
 static void
@@ -582,6 +616,12 @@ wsi_dxgi_finish_create_image(const struct wsi_swapchain *chain,
       container_of(chain, struct wsi_win32_swapchain, base);
    struct wsi_win32_image *win32_image =
       container_of(image, struct wsi_win32_image, base);
+
+   if (chain->blit.type == WSI_SWAPCHAIN_BUFFER_BLIT) {
+      VkResult result = wsi_finish_create_blit_context(chain, info, image);
+      if (result != VK_SUCCESS)
+         return result;
+   }
 
    return wsi_dxgi_create_blit_context(win32_chain, win32_image);
 }
@@ -606,6 +646,13 @@ wsi_dxgi_blit(struct wsi_swapchain *drv_chain, uint32_t image_index)
 
    uint64_t signal_value = ++chain->base.blit.timeline_values[image_index];
    queue->Signal(chain->d3d12_blit_fences[image_index], signal_value);
+   static bool logged = false;
+   if (!logged) {
+      logged = true;
+      ID3D12Device *d = (ID3D12Device *)wsi_device->win32.get_d3d12_device(chain->base.device);
+      fprintf(stderr, "wsi_dxgi_blit first frame: wait=%llu sig=%llu dev_rem=0x%lX\n",
+              (unsigned long long)wait_value, (unsigned long long)signal_value, d->GetDeviceRemovedReason());
+   }
 
    return VK_SUCCESS;
 }
@@ -626,7 +673,7 @@ wsi_create_dxgi_image_mem(const struct wsi_swapchain *drv_chain,
       NULL,
    };
 
-   assert(chain->base.blit.type != WSI_SWAPCHAIN_BUFFER_BLIT);
+   assert(chain->base.blit.type != WSI_SWAPCHAIN_BUFFER_BLIT || !wsi->win32.create_image_memory);
 
    struct wsi_win32_image *win32_image =
       container_of(image, struct wsi_win32_image, base);
@@ -692,8 +739,58 @@ wsi_create_dxgi_image_mem(const struct wsi_swapchain *drv_chain,
       info->select_image_memory_type(wsi, reqs.memoryTypeBits),
    };
 
-   if (!wsi->win32.create_image_memory)
+   if (chain->base.blit.type == WSI_SWAPCHAIN_BUFFER_BLIT) {
+      const VkExternalMemoryBufferCreateInfo buf_ext = {
+         VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+         NULL,
+         VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT,
+      };
+      const VkBufferCreateInfo buf_info = {
+         VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+         &buf_ext,
+         0,
+         info->linear_size,
+         VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+         VK_SHARING_MODE_EXCLUSIVE,
+      };
+      VkResult res = wsi->CreateBuffer(chain->base.device, &buf_info,
+                                       &chain->base.alloc, &image->blit.buffer);
+      if (res != VK_SUCCESS)
+         return res;
+
+      VkMemoryRequirements buf_reqs;
+      wsi->GetBufferMemoryRequirements(chain->base.device, image->blit.buffer, &buf_reqs);
+
+      VkMemoryDedicatedAllocateInfo buf_ded = {
+         VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+         &import_memory_info,
+         VK_NULL_HANDLE,
+         image->blit.buffer,
+      };
+      VkMemoryAllocateInfo buf_mem_info = {
+         VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         &buf_ded,
+         MAX2(info->linear_size, buf_reqs.size),
+         info->select_blit_dst_memory_type(wsi, buf_reqs.memoryTypeBits),
+      };
+      res = wsi->AllocateMemory(chain->base.device, &buf_mem_info,
+                                &chain->base.alloc, &image->blit.memory);
+      if (res != VK_SUCCESS)
+         return res;
+
+      res = wsi->BindBufferMemory(chain->base.device, image->blit.buffer,
+                                    image->blit.memory, 0);
+      if (res != VK_SUCCESS)
+         return res;
+
+      image->blit.to_foreign_queue = true;
+      image->num_planes = 1;
+      image->sizes[0] = info->linear_size;
+      image->row_pitches[0] = info->linear_stride;
+      image->offsets[0] = 0;
+   } else if (!wsi->win32.create_image_memory) {
       __vk_append_struct(&memory_info, &import_memory_info);
+   }
 
    return wsi->AllocateMemory(chain->base.device, &memory_info,
                               &chain->base.alloc, &image->memory);
@@ -704,10 +801,8 @@ wsi_dxgi_image_needs_blit(const struct wsi_device *wsi,
                           const struct wsi_dxgi_image_params *params,
                           VkDevice device)
 {
-   if (wsi->win32.requires_blits && wsi->win32.requires_blits(device))
-      return WSI_SWAPCHAIN_IMAGE_BLIT;
-   else if (params->storage_image)
-      return WSI_SWAPCHAIN_IMAGE_BLIT;
+   if ((wsi->win32.requires_blits && wsi->win32.requires_blits(device)) || params->storage_image)
+      return wsi->win32.create_image_memory ? WSI_SWAPCHAIN_IMAGE_BLIT : WSI_SWAPCHAIN_BUFFER_BLIT;
    return WSI_SWAPCHAIN_NO_BLIT;
 }
 
@@ -726,7 +821,16 @@ wsi_dxgi_configure_image(const struct wsi_swapchain *chain,
    info->image_type = WSI_IMAGE_TYPE_DXGI;
    info->create_mem = wsi_create_dxgi_image_mem;
 
-   if (chain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
+   if (chain->blit.type == WSI_SWAPCHAIN_BUFFER_BLIT) {
+      wsi_configure_buffer_image(chain, pCreateInfo,
+                                 D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
+                                 D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
+                                 info);
+      info->select_image_memory_type = wsi_select_device_memory_type;
+      info->select_blit_dst_memory_type = wsi_select_device_memory_type;
+      if (!wsi->win32.create_image_memory)
+         info->finish_create = wsi_dxgi_finish_create_image;
+   } else if (chain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
       wsi_configure_image_blit_image(chain, info);
       info->select_image_memory_type = wsi_select_device_memory_type;
       info->select_blit_dst_memory_type = wsi_select_device_memory_type;
@@ -1149,7 +1253,7 @@ wsi_win32_surface_create_swapchain_dxgi(
          VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT,
       };
       VkResult get_res = wsi->wsi->GetSemaphoreWin32HandleKHR(device, &get_info, &handle);
-      fprintf(stderr, "GetSemaphoreWin32HandleKHR: res=%d handle=%p\n", get_res, handle);
+      (void)get_res;
       hr = d3d12_device->OpenSharedHandle(handle,
                                           IID_PPV_ARGS(&chain->d3d12_blit_fences[i]));
       CloseHandle(handle);

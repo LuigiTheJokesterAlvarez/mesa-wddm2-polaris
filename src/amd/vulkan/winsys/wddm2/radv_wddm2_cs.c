@@ -602,7 +602,8 @@ radv_wddm2_submit_add_cs(struct radv_wddm2_ctx *ctx, struct submit_pdd_writer *p
          }
       } else {
          WRITE_ENTRY(pdd, GFX_IB, gfx_ib, entry) {
-            fprintf(stderr, "Adding IB with VA 0x%" PRIx64 " and length %u bytes\n", ib.va, ib.cdw * 4);
+            if (ctx->ws->dump_ibs)
+               fprintf(stderr, "Adding IB with VA 0x%" PRIx64 " and length %u bytes\n", ib.va, ib.cdw * 4);
             entry->len = ib.cdw * 4;
             entry->flags = flags;
             entry->ip_type = radv_wddm2_cs_translate_ip_type(cs->hw_ip);
@@ -762,7 +763,8 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
       }
       submit_pdd_writer_finalize(&pdd);
 
-      print_hex_data(stderr, pdd.buffer, pdd.offset);
+      if (ctx->ws->dump_ibs)
+         print_hex_data(stderr, pdd.buffer, pdd.offset);
 
       if (queue->handle) {
          static uint32_t submit_count = 0;

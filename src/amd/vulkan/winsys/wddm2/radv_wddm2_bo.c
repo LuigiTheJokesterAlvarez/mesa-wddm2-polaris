@@ -514,7 +514,7 @@ radv_wddm2_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, unsigned
    bo->base.obj_id = alloc_info.hAllocation;
    bo->base.size = phys_size;
    bo->base.handle = alloc_info.hAllocation;
-   fprintf(stderr, "allocation handle=0x%x\n", bo->base.handle);
+   // allocation handle created
 
    const D3DKMT_DESTROYALLOCATION2 destroy = {
       .hDevice = ws->device_h,
@@ -664,10 +664,12 @@ radv_wddm2_bo_from_handle(struct radeon_winsys *_ws, void *handle, unsigned prio
    }
 
    /* Allocate buffer for private driver data */
-   void *pdata = calloc(1, query_info.TotalPrivateDriverDataSize +
-                           query_info.ResourcePrivateDriverDataSize +
-                           query_info.PrivateRuntimeDataSize +
-                           query_info.NumAllocations * sizeof(D3DDDI_OPENALLOCATIONINFO2));
+   size_t min_pdata = sizeof(struct alloc_header) + sizeof(struct alloc_entry) + sizeof(struct alloc_surf);
+   size_t total_alloc = query_info.TotalPrivateDriverDataSize +
+                        query_info.ResourcePrivateDriverDataSize +
+                        query_info.PrivateRuntimeDataSize +
+                        query_info.NumAllocations * sizeof(D3DDDI_OPENALLOCATIONINFO2);
+   void *pdata = calloc(1, MAX2(total_alloc, min_pdata));
    if (!pdata) {
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
       goto error_alloc;
@@ -700,10 +702,6 @@ radv_wddm2_bo_from_handle(struct radeon_winsys *_ws, void *handle, unsigned prio
 
    bo->base.obj_id = bo->base.handle = alloc_info[0].hAllocation;
    bo->base.size = entry->bo_info.phys_size;
-   fprintf(stderr, "bo_from_handle: num=%u pdata=%u res=%u rt=%u hAlloc=0x%x phys=0x%" PRIx64 " swizzle=0x%x w=%u slice=%u\n",
-           query_info.NumAllocations, query_info.TotalPrivateDriverDataSize,
-           query_info.ResourcePrivateDriverDataSize, query_info.PrivateRuntimeDataSize,
-           bo->base.handle, bo->base.size, surf->swizzle_mode, surf->width, surf->slice_size);
 
    bo->md.u.gfx9.swizzle_mode = surf->swizzle_mode;
    bo->md.metadata_type = RADEON_METADATA_TYPE_KMW;
@@ -728,6 +726,8 @@ radv_wddm2_bo_from_handle(struct radeon_winsys *_ws, void *handle, unsigned prio
       goto error_import;
    }
    bo->base.va = map.VirtualAddress;
+   fprintf(stderr, "bo_from_handle mapped: h=0x%x size=0x%" PRIx64 " va=0x%" PRIx64 "\n",
+           bo->base.handle, bo->base.size, bo->base.va);
 
    if (alloc_size)
       *alloc_size = bo->base.size;
