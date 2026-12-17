@@ -726,8 +726,6 @@ radv_wddm2_bo_from_handle(struct radeon_winsys *_ws, void *handle, unsigned prio
       goto error_import;
    }
    bo->base.va = map.VirtualAddress;
-   fprintf(stderr, "bo_from_handle mapped: h=0x%x size=0x%" PRIx64 " va=0x%" PRIx64 "\n",
-           bo->base.handle, bo->base.size, bo->base.va);
 
    if (alloc_size)
       *alloc_size = bo->base.size;

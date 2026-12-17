@@ -591,9 +591,6 @@ wsi_dxgi_create_blit_context(struct wsi_win32_swapchain *chain,
    cmd_list->ResourceBarrier(1, &barrier);
 
    HRESULT close_hr = cmd_list->Close();
-   fprintf(stderr, "dxgi blit_ctx: type=%d %ux%u stride=%u size=%llu close=0x%lX\n",
-           chain->base.blit.type, chain->extent.width, chain->extent.height,
-           chain->base.image_info.linear_stride, (unsigned long long)chain->base.image_info.linear_size, close_hr);
    return SUCCEEDED(close_hr) ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
 }
 
@@ -646,13 +643,6 @@ wsi_dxgi_blit(struct wsi_swapchain *drv_chain, uint32_t image_index)
 
    uint64_t signal_value = ++chain->base.blit.timeline_values[image_index];
    queue->Signal(chain->d3d12_blit_fences[image_index], signal_value);
-   static bool logged = false;
-   if (!logged) {
-      logged = true;
-      ID3D12Device *d = (ID3D12Device *)wsi_device->win32.get_d3d12_device(chain->base.device);
-      fprintf(stderr, "wsi_dxgi_blit first frame: wait=%llu sig=%llu dev_rem=0x%lX\n",
-              (unsigned long long)wait_value, (unsigned long long)signal_value, d->GetDeviceRemovedReason());
-   }
 
    return VK_SUCCESS;
 }
