@@ -676,28 +676,23 @@ wsi_create_dxgi_image_mem(const struct wsi_swapchain *drv_chain,
       fprintf(stderr, "DXGI GetBuffer failed 0x%lX\n", ghr);
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
-
-
-   if (wsi->win32.create_image_memory) {
+   if (chain->base.blit.type == WSI_SWAPCHAIN_NO_BLIT) {
+      ID3D12Device *d12_dev = (ID3D12Device *)wsi->win32.get_d3d12_device(chain->base.device);
+      HRESULT hr = d12_dev->CreateSharedHandle((ID3D12DeviceChild *)win32_image->dxgi.swapchain_res, NULL, GENERIC_ALL, NULL, &import_memory_info.handle);
+      if (FAILED(hr))
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   } else if (wsi->win32.create_image_memory) {
       VkResult result =
          wsi->win32.create_image_memory(chain->base.device,
                                         win32_image->dxgi.swapchain_res,
                                         &chain->base.alloc,
-                                        chain->base.blit.type == WSI_SWAPCHAIN_NO_BLIT ?
-                                        &image->memory : &image->blit.memory);
-      if (result != VK_SUCCESS) {
-         fprintf(stderr, "win32.create_image_memory failed %d\n", result);
+                                        &image->blit.memory);
+      if (result != VK_SUCCESS)
          return result;
-      }
-
-      if (chain->base.blit.type == WSI_SWAPCHAIN_NO_BLIT)
-         return VK_SUCCESS;
 
       VkImageCreateInfo create = info->create;
-
       create.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
       create.initialLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-
       result = wsi->CreateImage(chain->base.device, &create,
                                 &chain->base.alloc, &image->blit.image);
       if (result != VK_SUCCESS)
@@ -1078,6 +1073,16 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
       rect_count,
       rects,
    };
+
+   if (chain->base.blit.type == WSI_SWAPCHAIN_NO_BLIT && chain->d3d12_blit_fences) {
+      ID3D12CommandQueue *queue = (ID3D12CommandQueue *)
+         chain->wsi->wsi->win32.get_d3d12_command_queue(chain->base.device);
+      if (queue) {
+         uint32_t image_idx = ((uintptr_t)image - (uintptr_t)chain->images) / sizeof(*image);
+         uint64_t wait_value = chain->base.blit.timeline_values[image_idx];
+         queue->Wait(chain->d3d12_blit_fences[image_idx], wait_value);
+      }
+   }
 
    image->state = WSI_IMAGE_QUEUED;
    UINT sync_interval = chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR ? 1 : 0;

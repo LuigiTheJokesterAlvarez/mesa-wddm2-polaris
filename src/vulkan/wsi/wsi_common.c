@@ -2375,6 +2375,16 @@ wsi_common_queue_present(const struct wsi_device *wsi,
             continue;
          }
 
+         if (swapchain->blit.type == WSI_SWAPCHAIN_NO_BLIT &&
+             swapchain->blit.semaphores && swapchain->blit.semaphores[image_index] != VK_NULL_HANDLE) {
+            signal_semaphore_infos[signal_semaphore_count++] = (VkSemaphoreSubmitInfo) {
+               .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+               .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+               .semaphore = swapchain->blit.semaphores[image_index],
+               .value = ++swapchain->blit.timeline_values[image_index],
+            };
+         }
+
          if (swapchain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
             command_buffer_infos[command_buffer_count++] = (VkCommandBufferSubmitInfo) {
                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
