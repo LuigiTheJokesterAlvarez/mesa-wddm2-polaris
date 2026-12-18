@@ -677,6 +677,7 @@ wsi_create_dxgi_image_mem(const struct wsi_swapchain *drv_chain,
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
 
+
    if (wsi->win32.create_image_memory) {
       VkResult result =
          wsi->win32.create_image_memory(chain->base.device,
@@ -792,7 +793,7 @@ wsi_dxgi_image_needs_blit(const struct wsi_device *wsi,
                           VkDevice device)
 {
    if ((wsi->win32.requires_blits && wsi->win32.requires_blits(device)) || params->storage_image)
-      return wsi->win32.create_image_memory ? WSI_SWAPCHAIN_IMAGE_BLIT : WSI_SWAPCHAIN_BUFFER_BLIT;
+      return WSI_SWAPCHAIN_IMAGE_BLIT;
    return WSI_SWAPCHAIN_NO_BLIT;
 }
 

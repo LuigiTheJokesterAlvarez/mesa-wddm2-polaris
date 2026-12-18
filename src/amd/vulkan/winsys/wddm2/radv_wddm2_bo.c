@@ -34,6 +34,7 @@
 #include "radv_wddm2_bo.h"
 #include "radv_wddm2_cs.h"
 #include "util/u_memory.h"
+#include "amd/common/sid.h"
 
 /* Xlib headers conflict with DXGI headers */
 #ifdef Status
@@ -129,16 +130,21 @@ struct alloc_surf {
    uint32_t format;
    uint32_t width;
    uint32_t height;
-   uint32_t width_in_texels;
-   uint32_t height_in_texels;
+   uint32_t pitch_bytes;
+   uint32_t aligned_height;
    uint32_t depth;
    uint32_t slice_size;
-   uint32_t _unknown0[16];
+   uint32_t _unknown0[4];
+   uint32_t tile_swizzle;
+   uint32_t _unknown1[4];
+   uint32_t legacy_tile_info;
+   uint32_t legacy_tile_index;
+   uint32_t _unknown2[5];
    uint32_t width2;
    uint32_t height2;
    uint32_t depth2;
    uint32_t size;
-   uint32_t _unknown1[41];
+   uint32_t _unknown3[41];
 };
 
 struct alloc_metadata  {
@@ -290,8 +296,8 @@ fill_alloc_pdata(struct radv_wddm2_winsys *ws, uint64_t size, unsigned alignment
       surf->resource_type = 1; // 1D
       surf->width = size;
       surf->height = 1;
-      surf->width_in_texels = size;
-      surf->height_in_texels = 1;
+      surf->pitch_bytes = size;
+      surf->aligned_height = 1;
       surf->depth = 1;
       surf->slice_size = size;
       surf->width2 = size;
@@ -703,10 +709,45 @@ radv_wddm2_bo_from_handle(struct radeon_winsys *_ws, void *handle, unsigned prio
    bo->base.obj_id = bo->base.handle = alloc_info[0].hAllocation;
    bo->base.size = entry->bo_info.phys_size;
 
-   bo->md.u.gfx9.swizzle_mode = surf->swizzle_mode;
    bo->md.metadata_type = RADEON_METADATA_TYPE_KMW;
-   bo->md.kmw.pitch_bytes = surf->width;
-   bo->md.kmw.surf_size = surf->slice_size;
+   if ((entry->enabled_sections & ALLOC_SECTION_SURF) == ALLOC_SECTION_SURF) {
+      bo->md.kmw.pitch_bytes = surf->pitch_bytes;
+      bo->md.kmw.surf_size = surf->slice_size;
+
+      if (ws->gpu_info.gfx_level < GFX9) {
+         uint32_t tile_idx = surf->legacy_tile_index & 0xff;
+         bool valid_tile_idx = (surf->legacy_tile_index & 0x80000000) &&
+                               tile_idx < ARRAY_SIZE(ws->gpu_info.si_tile_mode_array);
+         uint32_t array_mode = valid_tile_idx ?
+                               G_009910_ARRAY_MODE(ws->gpu_info.si_tile_mode_array[tile_idx]) : 0;
+
+         if (array_mode >= V_009910_ARRAY_2D_TILED_THIN1) {
+            bo->md.u.legacy.macrotile = RADEON_LAYOUT_TILED;
+            bo->md.u.legacy.microtile = RADEON_LAYOUT_TILED;
+         } else if (array_mode >= V_009910_ARRAY_1D_TILED_THIN1) {
+            bo->md.u.legacy.macrotile = RADEON_LAYOUT_LINEAR;
+            bo->md.u.legacy.microtile = RADEON_LAYOUT_TILED;
+         } else {
+            bo->md.u.legacy.macrotile = RADEON_LAYOUT_LINEAR;
+            bo->md.u.legacy.microtile = RADEON_LAYOUT_LINEAR;
+         }
+
+         uint32_t info = surf->legacy_tile_info;
+         uint32_t micro_tile_mode = (info >> 16) & 0x7;
+         bo->md.u.legacy.scanout = (array_mode >= V_009910_ARRAY_1D_TILED_THIN1) &&
+                                   (micro_tile_mode == V_009910_ADDR_SURF_DISPLAY_MICRO_TILING);
+         bo->md.u.legacy.num_banks = 2 << (info & 0x7);
+         bo->md.u.legacy.bankw = 1 << ((info >> 3) & 0x7);
+         bo->md.u.legacy.bankh = 1 << ((info >> 6) & 0x7);
+         bo->md.u.legacy.mtilea = 1 << ((info >> 9) & 0x7);
+         bo->md.u.legacy.tile_split = 64 << ((info >> 12) & 0xf);
+         bo->md.u.legacy.pipe_config = (info >> 19) & 0x1f;
+         bo->md.u.legacy.stride = surf->pitch_bytes;
+         bo->md.kmw.tile_swizzle = surf->tile_swizzle;
+      } else {
+         bo->md.u.gfx9.swizzle_mode = surf->swizzle_mode;
+      }
+   }
 
    /* Map the opened allocation into GPU virtual address space */
    D3DDDI_MAPGPUVIRTUALADDRESS map = {

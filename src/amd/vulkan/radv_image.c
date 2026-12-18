@@ -578,6 +578,8 @@ radv_patch_image_from_extra_info(struct radv_device *device, struct radv_image *
          image->planes[plane].surface.flags |= RADEON_SURF_SCANOUT;
          if (instance->debug_flags & RADV_DEBUG_NO_DISPLAY_DCC)
             image->planes[plane].surface.flags |= RADEON_SURF_DISABLE_DCC;
+      } else if (create_info->bo_metadata) {
+         image->planes[plane].surface.flags &= ~RADEON_SURF_SCANOUT;
       }
 
       if (create_info->prime_blit_src && !pdev->info.sdma_supports_compression) {
@@ -1289,18 +1291,26 @@ radv_image_create_layout(struct radv_device *device, struct radv_image_create_in
 
             surf->tile_swizzle = md->kmw.tile_swizzle;
 
-            if (md->kmw.pitch_bytes && pdev->info.gfx_level >= GFX9) {
+            if (md->kmw.pitch_bytes) {
                unsigned pitch = md->kmw.pitch_bytes / surf->bpe;
 
-               if (pitch != surf->u.gfx9.surf_pitch) {
-                  unsigned slices = surf->surf_size / surf->u.gfx9.surf_slice_size;
+               if (pdev->info.gfx_level >= GFX9) {
+                  if (pitch != surf->u.gfx9.surf_pitch) {
+                     unsigned slices = surf->surf_size / surf->u.gfx9.surf_slice_size;
 
-                  surf->u.gfx9.uses_custom_pitch = true;
-                  surf->u.gfx9.surf_pitch = pitch;
-                  surf->u.gfx9.epitch = pitch - 1;
-                  surf->u.gfx9.pitch[0] = pitch;
-                  surf->u.gfx9.surf_slice_size = (uint64_t)pitch * surf->u.gfx9.surf_height * surf->bpe;
-                  surf->total_size = surf->surf_size = surf->u.gfx9.surf_slice_size * slices;
+                     surf->u.gfx9.uses_custom_pitch = true;
+                     surf->u.gfx9.surf_pitch = pitch;
+                     surf->u.gfx9.epitch = pitch - 1;
+                     surf->u.gfx9.pitch[0] = pitch;
+                     surf->u.gfx9.surf_slice_size = (uint64_t)pitch * surf->u.gfx9.surf_height * surf->bpe;
+                     surf->total_size = surf->surf_size = surf->u.gfx9.surf_slice_size * slices;
+                  }
+               } else if (pitch != surf->u.legacy.level[0].nblk_x && image->vk.mip_levels == 1 &&
+                          image->vk.array_layers == 1) {
+                  surf->u.legacy.level[0].nblk_x = pitch;
+                  surf->u.legacy.level[0].slice_size_dw =
+                     ((uint64_t)pitch * surf->u.legacy.level[0].nblk_y * surf->bpe) / 4;
+                  surf->total_size = surf->surf_size = (uint64_t)surf->u.legacy.level[0].slice_size_dw * 4;
                }
             }
 

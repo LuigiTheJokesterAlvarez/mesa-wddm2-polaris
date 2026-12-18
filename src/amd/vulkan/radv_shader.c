@@ -174,6 +174,204 @@ radv_can_dump_shader_stats(struct radv_device *device, nir_shader *nir)
    return instance->debug_flags & RADV_DEBUG_DUMP_SHADER_STATS && !is_meta_shader(nir);
 }
 
+static bool
+radv_def_outside_loop(nir_def *def, const nir_loop *loop)
+{
+   const nir_cf_node *node = &nir_def_instr(def)->block->cf_node;
+   while (node) {
+      if (node == &loop->cf_node)
+         return false;
+      node = node->parent;
+   }
+   return true;
+}
+
+static bool
+radv_alu_is_reassoc_safe(const nir_alu_instr *alu)
+{
+   return !(alu->fp_math_ctrl & (nir_fp_exact | nir_fp_preserve_inf | nir_fp_preserve_nan));
+}
+
+static bool
+radv_is_scalar_f32_src(const nir_alu_src *src)
+{
+   return src->src.ssa->num_components == 1 &&
+          src->src.ssa->bit_size == 32 &&
+          src->swizzle[0] == 0;
+}
+
+static bool
+radv_opt_loop_fma_rcp_block(nir_builder *b, nir_block *block, nir_loop *loop)
+{
+   bool progress = false;
+   nir_block *header = nir_loop_first_block(loop);
+
+   nir_foreach_instr_safe(instr, block) {
+      if (instr->type != nir_instr_type_alu)
+         continue;
+
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->def.num_components != 1 || alu->def.bit_size != 32 ||
+          !radv_alu_is_reassoc_safe(alu))
+         continue;
+
+      /* 1) Distribute loop-invariant multiply across ffma inside loop:
+       *    fmul(ffma(inv_a, var_b, inv_c), inv_k) -> ffma(inv_a*inv_k, var_b, inv_c*inv_k)
+       */
+      if (alu->op == nir_op_fmul &&
+          radv_is_scalar_f32_src(&alu->src[0]) &&
+          radv_is_scalar_f32_src(&alu->src[1])) {
+         nir_def *s0 = alu->src[0].src.ssa;
+         nir_def *s1 = alu->src[1].src.ssa;
+         bool o0 = radv_def_outside_loop(s0, loop);
+         bool o1 = radv_def_outside_loop(s1, loop);
+         if (o0 != o1) {
+            nir_def *k = o0 ? s0 : s1;
+            nir_def *x = o0 ? s1 : s0;
+            if (nir_def_instr(x)->type == nir_instr_type_alu) {
+               nir_alu_instr *fma = nir_instr_as_alu(nir_def_instr(x));
+               if (fma->op == nir_op_ffma &&
+                   radv_alu_is_reassoc_safe(fma) &&
+                   list_is_singular(&fma->def.uses) &&
+                   radv_is_scalar_f32_src(&fma->src[0]) &&
+                   radv_is_scalar_f32_src(&fma->src[1]) &&
+                   radv_is_scalar_f32_src(&fma->src[2])) {
+                  nir_def *a = fma->src[0].src.ssa;
+                  nir_def *bv = fma->src[1].src.ssa;
+                  nir_def *c = fma->src[2].src.ssa;
+                  bool oa = radv_def_outside_loop(a, loop);
+                  bool ob = radv_def_outside_loop(bv, loop);
+                  bool oc = radv_def_outside_loop(c, loop);
+                  if (oc && oa != ob) {
+                     nir_def *inv = oa ? a : bv;
+                     nir_def *var = oa ? bv : a;
+                     b->cursor = nir_before_cf_node(&loop->cf_node);
+                     nir_def *inv_k = nir_fmul(b, inv, k);
+                     nir_def *c_k = nir_fmul(b, c, k);
+                     b->cursor = nir_before_instr(&alu->instr);
+                     nir_def *res = nir_ffma(b, inv_k, var, c_k);
+                     nir_def_replace(&alu->def, res);
+                     progress = true;
+                     continue;
+                  }
+               }
+            }
+         }
+      }
+
+      /* 2) Strength-reduce frcp(phi(init, fmul(phi, const))) -> parallel inv_phi *= 1/const */
+      if (alu->op == nir_op_frcp && radv_is_scalar_f32_src(&alu->src[0])) {
+         nir_def *d = alu->src[0].src.ssa;
+         if (nir_def_instr(d)->type == nir_instr_type_phi &&
+             nir_def_instr(d)->block == header) {
+            nir_phi_instr *phi = nir_instr_as_phi(nir_def_instr(d));
+            nir_block *init_pred = NULL, *latch_pred = NULL;
+            nir_def *init_def = NULL, *step_def = NULL;
+            unsigned src_count = 0;
+
+            nir_foreach_phi_src(ps, phi) {
+               src_count++;
+               if (src_count > 2)
+                  break;
+               if (ps->pred->cf_node.parent == &loop->cf_node ||
+                   !radv_def_outside_loop(ps->src.ssa, loop)) {
+                  latch_pred = ps->pred;
+                  step_def = ps->src.ssa;
+               } else {
+                  init_pred = ps->pred;
+                  init_def = ps->src.ssa;
+               }
+            }
+
+            if (src_count == 2 && init_pred && latch_pred &&
+                nir_def_instr(step_def)->type == nir_instr_type_alu) {
+               nir_alu_instr *step = nir_instr_as_alu(nir_def_instr(step_def));
+               if (step->op == nir_op_fmul && radv_alu_is_reassoc_safe(step) &&
+                   radv_is_scalar_f32_src(&step->src[0]) &&
+                   radv_is_scalar_f32_src(&step->src[1])) {
+                  nir_def *m0 = step->src[0].src.ssa;
+                  nir_def *m1 = step->src[1].src.ssa;
+                  nir_def *c_def = (m0 == &phi->def) ? m1 : (m1 == &phi->def ? m0 : NULL);
+                  if (c_def && nir_def_instr(c_def)->type == nir_instr_type_load_const) {
+                     float cf = nir_const_value_as_float(
+                        nir_instr_as_load_const(nir_def_instr(c_def))->value[0], 32);
+                     float inv_cf = (cf != 0.0f) ? (1.0f / cf) : 0.0f;
+                     if (isfinite(cf) && fabsf(cf) > 1e-10f && fabsf(cf) < 1e10f &&
+                         isfinite(inv_cf) && fabsf(inv_cf) > 1e-10f && fabsf(inv_cf) < 1e10f &&
+                         radv_def_outside_loop(init_def, loop)) {
+                        b->cursor = nir_before_cf_node(&loop->cf_node);
+                        nir_def *inv_init = nir_frcp(b, init_def);
+
+                        nir_phi_instr *inv_phi = nir_phi_instr_create(b->shader);
+                        nir_def_init(&inv_phi->instr, &inv_phi->def, 1, 32);
+
+                        b->cursor = nir_after_instr(nir_def_instr(step_def));
+                        nir_def *inv_step = nir_fmul_imm(b, &inv_phi->def, inv_cf);
+
+                        nir_phi_instr_add_src(inv_phi, init_pred, inv_init);
+                        nir_phi_instr_add_src(inv_phi, latch_pred, inv_step);
+                        b->cursor = nir_before_block(header);
+                        nir_builder_instr_insert(b, &inv_phi->instr);
+
+                        nir_def_replace(&alu->def, &inv_phi->def);
+                        progress = true;
+                     }
+                  }
+               }
+            }
+         }
+      }
+   }
+
+   return progress;
+}
+
+static bool
+radv_opt_loop_fma_rcp_cf_list(nir_builder *b, struct exec_list *cf_list)
+{
+   bool progress = false;
+   foreach_list_typed(nir_cf_node, cf_node, node, cf_list) {
+      switch (cf_node->type) {
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(cf_node);
+         progress |= radv_opt_loop_fma_rcp_cf_list(b, &nif->then_list);
+         progress |= radv_opt_loop_fma_rcp_cf_list(b, &nif->else_list);
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(cf_node);
+         progress |= radv_opt_loop_fma_rcp_cf_list(b, &loop->body);
+         if (exec_list_is_empty(&loop->continue_list)) {
+            nir_foreach_block_in_cf_node(block, cf_node) {
+               progress |= radv_opt_loop_fma_rcp_block(b, block, loop);
+            }
+         }
+         break;
+      }
+      default:
+         break;
+      }
+   }
+   return progress;
+}
+
+static bool
+radv_opt_loop_fma_rcp(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      bool impl_progress = radv_opt_loop_fma_rcp_cf_list(&b, &impl->body);
+      if (impl_progress) {
+         nir_progress(true, impl, nir_metadata_control_flow);
+         progress = true;
+      } else {
+         nir_progress(false, impl, nir_metadata_all);
+      }
+   }
+   return progress;
+}
+
 void
 radv_optimize_nir(struct nir_shader *shader, bool optimize_conservatively)
 {
@@ -781,6 +979,10 @@ radv_shader_spirv_to_nir(struct radv_device *device, struct radv_shader_stage *s
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
 
       radv_optimize_nir(nir, false);
+      bool loop_fma_rcp = false;
+      NIR_PASS(loop_fma_rcp, nir, radv_opt_loop_fma_rcp);
+      if (loop_fma_rcp)
+         radv_optimize_nir(nir, false);
 
       NIR_PASS(_, nir, nir_opt_memcpy);
       NIR_PASS(_, nir, nir_opt_deref);
