@@ -2327,7 +2327,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
          /* For TIMING_QUEUE_FULL_EXT, ensure sync objects are signaled,
           * but don't do any real work. */
          if (results[i] == VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT ||
-               (!separate_queue_blit && wsi->blit == NULL && results[i] == VK_SUCCESS)) {
+               (!separate_queue_blit && (wsi->blit == NULL || swapchain->blit.type == WSI_SWAPCHAIN_NO_BLIT) && results[i] == VK_SUCCESS)) {
             for (uint32_t j = 0; j < image_signal_infos[i].semaphore_count; j++) {
                signal_semaphore_infos[signal_semaphore_count++] =
                      image_signal_infos[i].semaphore_infos[j];
@@ -2358,6 +2358,14 @@ wsi_common_queue_present(const struct wsi_device *wsi,
                   continue;
             }
 
+            if (wsi->blit && swapchain->blit.type == WSI_SWAPCHAIN_BUFFER_BLIT) {
+               command_buffer_infos[command_buffer_count++] = (VkCommandBufferSubmitInfo) {
+                  .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+                  .commandBuffer =
+                     image->blit.cmd_buffers[queue->queue_family_index],
+               };
+            }
+
             signal_semaphore_infos[signal_semaphore_count++] = (VkSemaphoreSubmitInfo) {
                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
                .stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
@@ -2365,6 +2373,16 @@ wsi_common_queue_present(const struct wsi_device *wsi,
                .value = ++swapchain->blit.timeline_values[image_index],
             };
             continue;
+         }
+
+         if (swapchain->blit.type == WSI_SWAPCHAIN_NO_BLIT &&
+             swapchain->blit.semaphores && swapchain->blit.semaphores[image_index] != VK_NULL_HANDLE) {
+            signal_semaphore_infos[signal_semaphore_count++] = (VkSemaphoreSubmitInfo) {
+               .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+               .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+               .semaphore = swapchain->blit.semaphores[image_index],
+               .value = ++swapchain->blit.timeline_values[image_index],
+            };
          }
 
          if (swapchain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
@@ -2857,7 +2875,8 @@ wsi_cmd_blit_image_to_buffer(VkCommandBuffer cmd_buffer,
                              uint32_t qfi)
 {
    assert(info->image_type == WSI_IMAGE_TYPE_CPU ||
-          info->image_type == WSI_IMAGE_TYPE_DRM);
+          info->image_type == WSI_IMAGE_TYPE_DRM ||
+          info->image_type == WSI_IMAGE_TYPE_DXGI);
 
    VkImageMemoryBarrier img_mem_barrier = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,

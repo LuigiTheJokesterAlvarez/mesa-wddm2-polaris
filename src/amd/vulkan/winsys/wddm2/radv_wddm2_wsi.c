@@ -31,6 +31,7 @@
 #include "radv_device.h"
 #include "vk_dxgi.h"
 #include "wsi_common.h"
+#include "util/u_debug.h"
 
 static void *
 radv_wddm2_wsi_get_d3d12_device(VkDevice _device)
@@ -64,7 +65,7 @@ radv_wddm2_wsi_get_d3d12_command_queue(VkDevice _device)
 static bool
 radv_wddm2_wsi_needs_blits(VkDevice _device)
 {
-   return true;
+   return !debug_get_bool_option("RADV_WDDM2_NO_BLIT", false);
 }
 
 void

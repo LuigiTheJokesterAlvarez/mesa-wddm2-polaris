@@ -9,6 +9,7 @@
 #include "radv_wsi.h"
 #include "meta/radv_meta.h"
 #include "util/macros.h"
+#include "util/u_debug.h"
 #include "radv_debug.h"
 #include "vk_fence.h"
 #include "vk_semaphore.h"
@@ -78,7 +79,7 @@ radv_init_wsi(struct radv_physical_device *pdev)
    const struct radv_instance *instance = radv_physical_device_instance(pdev);
 
 #ifdef _WIN32
-   bool sw = false;
+   bool sw = debug_get_bool_option("RADV_WDDM2_WSI_SW", false);
 #else
    bool sw = true;
 #endif

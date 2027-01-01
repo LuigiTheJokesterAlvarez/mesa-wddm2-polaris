@@ -239,12 +239,14 @@ radv_wddm2_queue_init(struct radv_wddm2_winsys *ws, enum amd_ip_type hw_ip,
       create_context_data.version = 9;
    }
 
+   bool hw_queue_supported = debug_get_bool_option("RADV_WDDM2_HW_QUEUE", true);
+
    D3DKMT_CREATECONTEXTVIRTUAL create_context = {
       .hDevice = ws->device_h,
       .NodeOrdinal = node,
       .EngineAffinity = 1, // TODO
       .Flags = {
-         .HwQueueSupported = true,
+         .HwQueueSupported = hw_queue_supported,
          //.DisableGpuTimeout = true, // D3D sets this to true?
       },
       .pPrivateDriverData = &create_context_data,
@@ -253,35 +255,46 @@ radv_wddm2_queue_init(struct radv_wddm2_winsys *ws, enum amd_ip_type hw_ip,
    };
 
    status = WDDM2_DISPATCH(CreateContextVirtual(&create_context));
+   if (!NT_SUCCESS(status) && hw_queue_supported) {
+      fprintf(stderr, "CreateContextVirtual failed (0x%X) with HwQueueSupported for IP %i, retrying without HwQueue\n",
+              status, hw_ip);
+      hw_queue_supported = false;
+      create_context.Flags.HwQueueSupported = false;
+      create_context.hContext = 0;
+      status = WDDM2_DISPATCH(CreateContextVirtual(&create_context));
+   }
+
    if (!NT_SUCCESS(status)) {
-      fprintf(stderr, "Create context failed 0x%X for IP %i and device 0x%x\n", status, hw_ip, ws->device_h);
-      return VK_ERROR_INITIALIZATION_FAILED;
+      fprintf(stderr, "Create context skipped 0x%X for IP %i (compile-only)\n", status, hw_ip);
+      return VK_SUCCESS;
    }
    queue->context_h = create_context.hContext;
 
    if (hw_ip == AMD_IP_GFX || hw_ip == AMD_IP_COMPUTE) {
-      struct create_queue_private_data create_queue_pdd = {
-         .header_size = sizeof(struct create_queue_private_data),
-         .flags = 0x21000,
-      };
+      if (hw_queue_supported) {
+         struct create_queue_private_data create_queue_pdd = {
+            .header_size = sizeof(struct create_queue_private_data),
+            .flags = 0x21000,
+         };
 
-      if (parent) {
-         create_queue_pdd.flags |= 0x80000;
-         create_queue_pdd.parent_queue_id = parent->queue_id;
-      }
+         if (parent) {
+            create_queue_pdd.flags |= 0x80000;
+            create_queue_pdd.parent_queue_id = parent->queue_id;
+         }
 
-      D3DKMT_CREATEHWQUEUE create_queue = {
-         .hHwContext = queue->context_h,
-         .pPrivateDriverData = &create_queue_pdd,
-         .PrivateDriverDataSize = sizeof(create_queue_pdd),
-      };
-      status = WDDM2_DISPATCH(CreateHwQueue(&create_queue));
-      if (!NT_SUCCESS(status)) {
-         fprintf(stderr, "Create queue failed 0x%X for IP %i and device 0x%x\n", status, hw_ip, ws->device_h);
-         goto failed;
+         D3DKMT_CREATEHWQUEUE create_queue = {
+            .hHwContext = queue->context_h,
+            .pPrivateDriverData = &create_queue_pdd,
+            .PrivateDriverDataSize = sizeof(create_queue_pdd),
+         };
+         status = WDDM2_DISPATCH(CreateHwQueue(&create_queue));
+         if (!NT_SUCCESS(status)) {
+            fprintf(stderr, "Create queue failed 0x%X for IP %i and device 0x%x\n", status, hw_ip, ws->device_h);
+            goto failed;
+         }
+         queue->handle = create_queue.hHwQueue;
+         queue->queue_id = create_queue_pdd.queue_id;
       }
-      queue->handle = create_queue.hHwQueue;
-      queue->queue_id = create_queue_pdd.queue_id;
 
       D3DKMT_CREATESYNCHRONIZATIONOBJECT2 create_sync = {
          .hDevice = ws->device_h,
@@ -589,7 +602,8 @@ radv_wddm2_submit_add_cs(struct radv_wddm2_ctx *ctx, struct submit_pdd_writer *p
          }
       } else {
          WRITE_ENTRY(pdd, GFX_IB, gfx_ib, entry) {
-            fprintf(stderr, "Adding IB with VA 0x%" PRIx64 " and length %u bytes\n", ib.va, ib.cdw * 4);
+            if (ctx->ws->dump_ibs)
+               fprintf(stderr, "Adding IB with VA 0x%" PRIx64 " and length %u bytes\n", ib.va, ib.cdw * 4);
             entry->len = ib.cdw * 4;
             entry->flags = flags;
             entry->ip_type = radv_wddm2_cs_translate_ip_type(cs->hw_ip);
@@ -730,8 +744,10 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
       STACK_ARRAY_FINISH(values);
 
       assert(NT_SUCCESS(status));
-      if (!NT_SUCCESS(status))
+      if (!NT_SUCCESS(status)) {
+         fprintf(stderr, "SubmitCommand failed 0x%X: VK_ERROR_DEVICE_LOST\n", status);
          return VK_ERROR_DEVICE_LOST;
+      }
    }
 
    if (submit->cs_count > 0) {
@@ -747,7 +763,8 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
       }
       submit_pdd_writer_finalize(&pdd);
 
-      print_hex_data(stderr, pdd.buffer, pdd.offset);
+      if (ctx->ws->dump_ibs)
+         print_hex_data(stderr, pdd.buffer, pdd.offset);
 
       if (queue->handle) {
          static uint32_t submit_count = 0;

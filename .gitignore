@@ -5,5 +5,8 @@
 *.pyo
 *.out
 /build
+/dist
 .venv/
 *.mda.tar
+
+native.ini

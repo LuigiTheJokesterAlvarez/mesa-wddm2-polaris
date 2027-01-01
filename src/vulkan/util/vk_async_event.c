@@ -68,7 +68,7 @@ vk_async_event_wait(HANDLE event, uint64_t rel_timeout_ns)
 
 #ifdef _WIN32
    DWORD ret = WaitForSingleObject(event, rel_timeout_ms);
-   fprintf(stderr, "WaitForSingleObject: 0x%X\n", ret);
+   (void)ret;
    switch (ret) {
    case WAIT_TIMEOUT:
       fprintf(stderr, "TIMEOUT\n");
